@@ -700,7 +700,7 @@ applyrules(Client *c)
 		XFree(ch.res_class);
 	if (ch.res_name)
 		XFree(ch.res_name);
-	c->tags = c->tags & TAGMASK ? c->tags & TAGMASK : c->mon->tagset[c->mon->seltags] & TAGMASK;
+	c->tags = c->tags & TAGMASK ? c->tags & TAGMASK : c->mon->tagset[c->mon->seltags];
 }
 
 int
@@ -1291,8 +1291,8 @@ drawstatusbar(Monitor *m, int bh, char* stext) {
 				text[i] = '\0';
 				w += TEXTW(text) - lrpad;
 				text[i] = '^';
-				if (text[i+1] == 'f')
-					w += atoi(text + i + 2);
+				if (text[++i] == 'f')
+					w += atoi(text + ++i);
 			} else {
 				isCode = 0;
 				text = text + i + 1;
@@ -1367,7 +1367,7 @@ drawstatusbar(Monitor *m, int bh, char* stext) {
 					int rh = atoi(text + ++i);
 					drw_rect(drw, rx + x - 2 * sp, ry + vp / 2, rw, MIN(rh, bh - vp), 1, 0);
 				} else if (text[i] == 'f') {
-					x += atoi(text + i + 1);
+					x += atoi(text + ++i);
 				}
 			}
 			if (text[i] == '\0')
@@ -1840,9 +1840,7 @@ manage(Window w, XWindowAttributes *wa)
 	c->y = MAX(c->y, c->mon->wy);
 	c->bw = borderpx;
 
-	/* a scratchpad's dialog inherits its bit: keep the scratchpad shown */
-	if (!(c->tags & SCRATCHMASK))
-		selmon->tagset[selmon->seltags] &= ~SCRATCHMASK;
+	selmon->tagset[selmon->seltags] &= ~SCRATCHMASK;
 	for (i = 0; i < LENGTH(scratchpads); i++) {
 		if (!strcmp(c->name, scratchpads[i].name)) {
 			c->mon->tagset[c->mon->seltags] |= c->tags = SCRATCHTAG(i);
@@ -3137,13 +3135,6 @@ quickrelease(Window w)
 	if (w != quickkeys)
 		return;
 	quickkeys = 0;
-	/* another popup may still be open: the newest one gets the keyboard */
-	for (int i = nextwins - 1; i >= 0; i--)
-		if (wantskeys(extwins[i].win, &extwins[i])) {
-			quickkeys = extwins[i].win;
-			XSetInputFocus(dpy, quickkeys, RevertToPointerRoot, CurrentTime);
-			return;
-		}
 	if (selmon && selmon->sel)
 		setfocus(selmon->sel);
 	else
