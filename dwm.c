@@ -389,6 +389,8 @@ static void updatesystrayiconstate(Client *i, XPropertyEvent *ev);
 static void updatetitle(Client *c);
 static void updatewindowtype(Client *c);
 static void updatewmhints(Client *c);
+static void loadpertag(Monitor *m);
+static void switchtags(Monitor *m, unsigned int mask);
 static void view(const Arg *arg);
 static Client *wintoclient(Window w);
 static Monitor *wintomon(Window w);
@@ -698,7 +700,7 @@ applyrules(Client *c)
 		XFree(ch.res_class);
 	if (ch.res_name)
 		XFree(ch.res_name);
-	c->tags = c->tags & TAGMASK ? c->tags & TAGMASK : c->mon->tagset[c->mon->seltags];
+	c->tags = c->tags & TAGMASK ? c->tags & TAGMASK : c->mon->tagset[c->mon->seltags] & TAGMASK;
 }
 
 int
@@ -1289,8 +1291,8 @@ drawstatusbar(Monitor *m, int bh, char* stext) {
 				text[i] = '\0';
 				w += TEXTW(text) - lrpad;
 				text[i] = '^';
-				if (text[++i] == 'f')
-					w += atoi(text + ++i);
+				if (text[i+1] == 'f')
+					w += atoi(text + i + 2);
 			} else {
 				isCode = 0;
 				text = text + i + 1;
@@ -1365,7 +1367,7 @@ drawstatusbar(Monitor *m, int bh, char* stext) {
 					int rh = atoi(text + ++i);
 					drw_rect(drw, rx + x - 2 * sp, ry + vp / 2, rw, MIN(rh, bh - vp), 1, 0);
 				} else if (text[i] == 'f') {
-					x += atoi(text + ++i);
+					x += atoi(text + i + 1);
 				}
 			}
 			if (text[i] == '\0')
@@ -1838,7 +1840,9 @@ manage(Window w, XWindowAttributes *wa)
 	c->y = MAX(c->y, c->mon->wy);
 	c->bw = borderpx;
 
-	selmon->tagset[selmon->seltags] &= ~SCRATCHMASK;
+	/* a scratchpad's dialog inherits its bit: keep the scratchpad shown */
+	if (!(c->tags & SCRATCHMASK))
+		selmon->tagset[selmon->seltags] &= ~SCRATCHMASK;
 	for (i = 0; i < LENGTH(scratchpads); i++) {
 		if (!strcmp(c->name, scratchpads[i].name)) {
 			c->mon->tagset[c->mon->seltags] |= c->tags = SCRATCHTAG(i);
@@ -1864,10 +1868,12 @@ manage(Window w, XWindowAttributes *wa)
 		XRaiseWindow(dpy, c->win);
 	attach(c);
 	/* follow tag: switch view to the client's tag if it's not on the current tag */
-    if (!(c->tags & c->mon->tagset[c->mon->seltags])) {
-        c->mon->seltags ^= 1;
-        c->mon->tagset[c->mon->seltags] = c->tags;
-    }
+	if (!(c->tags & c->mon->tagset[c->mon->seltags])) {
+		if (c->tags & SCRATCHMASK) /* show the scratchpad over the current view */
+			c->mon->tagset[c->mon->seltags] = (c->mon->tagset[c->mon->seltags] & ~SCRATCHMASK) | c->tags;
+		else
+			switchtags(c->mon, c->tags);
+	}
 	attachstack(c);
 	XChangeProperty(dpy, root, netatom[NetClientList], XA_WINDOW, 32, PropModeAppend,
 		(unsigned char *) &(c->win), 1);
@@ -2278,8 +2284,7 @@ shifttag(const Arg *arg) {
 	c->tags = shifted.ui;
 
 	/* FOLLOW TAG: switch to the tag where the window moved */
-	selmon->seltags ^= 1;
-	selmon->tagset[selmon->seltags] = shifted.ui;
+	view(&shifted);
 
 	focus(c);
 	arrange(selmon);
@@ -3132,6 +3137,13 @@ quickrelease(Window w)
 	if (w != quickkeys)
 		return;
 	quickkeys = 0;
+	/* another popup may still be open: the newest one gets the keyboard */
+	for (int i = nextwins - 1; i >= 0; i--)
+		if (wantskeys(extwins[i].win, &extwins[i])) {
+			quickkeys = extwins[i].win;
+			XSetInputFocus(dpy, quickkeys, RevertToPointerRoot, CurrentTime);
+			return;
+		}
 	if (selmon && selmon->sel)
 		setfocus(selmon->sel);
 	else
@@ -3582,35 +3594,56 @@ updatewmhints(Client *c)
 	}
 }
 
+/* restore the layout settings of the monitor's current pertag slot */
+void
+loadpertag(Monitor *m)
+{
+	unsigned int cur = m->pertag->curtag;
+
+	m->nmaster = m->pertag->nmasters[cur];
+	m->mfact = m->pertag->mfacts[cur];
+	m->sellt = m->pertag->sellts[cur];
+	m->lt[m->sellt] = m->pertag->ltidxs[cur][m->sellt];
+	m->lt[m->sellt^1] = m->pertag->ltidxs[cur][m->sellt^1];
+}
+
+/* view the tags in mask on monitor m; the caller arranges */
+void
+switchtags(Monitor *m, unsigned int mask)
+{
+	unsigned int i = 0;
+
+	mask &= TAGMASK;
+	m->seltags ^= 1; /* toggle sel tagset */
+	m->tagset[m->seltags] = mask;
+	m->pertag->prevtag = m->pertag->curtag;
+
+	if (mask == TAGMASK)
+		m->pertag->curtag = 0;
+	else {
+		while (!(mask & 1 << i))
+			i++;
+		m->pertag->curtag = i + 1;
+	}
+	loadpertag(m);
+}
+
 void
 view(const Arg *arg)
 {
-	int i;
 	unsigned int tmptag;
+
 	if ((arg->ui & TAGMASK) == selmon->tagset[selmon->seltags])
 		return;
-	selmon->seltags ^= 1; /* toggle sel tagset */
-	if (arg->ui & TAGMASK) {
- 		selmon->tagset[selmon->seltags] = arg->ui & TAGMASK;
-		selmon->pertag->prevtag = selmon->pertag->curtag;
-
-		if (arg->ui == ~0)
-			selmon->pertag->curtag = 0;
-		else {
-			for (i = 0; !(arg->ui & 1 << i); i++) ;
-			selmon->pertag->curtag = i + 1;
-		}
-	} else {
+	if (arg->ui & TAGMASK)
+		switchtags(selmon, arg->ui);
+	else { /* back to the previous view */
+		selmon->seltags ^= 1;
 		tmptag = selmon->pertag->prevtag;
 		selmon->pertag->prevtag = selmon->pertag->curtag;
 		selmon->pertag->curtag = tmptag;
+		loadpertag(selmon);
 	}
-
-	selmon->nmaster = selmon->pertag->nmasters[selmon->pertag->curtag];
-	selmon->mfact = selmon->pertag->mfacts[selmon->pertag->curtag];
-	selmon->sellt = selmon->pertag->sellts[selmon->pertag->curtag];
-	selmon->lt[selmon->sellt] = selmon->pertag->ltidxs[selmon->pertag->curtag][selmon->sellt];
-	selmon->lt[selmon->sellt^1] = selmon->pertag->ltidxs[selmon->pertag->curtag][selmon->sellt^1];
 
 	focus(NULL);
 	arrange(selmon);

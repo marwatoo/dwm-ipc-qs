@@ -83,97 +83,64 @@ ipc_create_socket(const char *filename)
 }
 
 /**
- * Internal function used to receive IPC messages from a given file descriptor.
+ * Read as much of the client's next message as is available, without blocking.
  *
- * Returns -1 on error reading (could be EAGAIN or EINTR)
- * Returns -2 if EOF before header could be read
- * Returns -3 if invalid IPC header
- * Returns -4 if message length exceeds MAX_MESSAGE_SIZE
+ * Returns 0 when a whole message has arrived (the caller frees *msg), -2 when
+ * more data is needed, and -1 on EOF, read error or an invalid header.
  */
 static int
-ipc_recv_message(int fd, uint8_t *msg_type, uint32_t *reply_size,
-                 uint8_t **reply)
+ipc_recv_message(IPCClient *c, uint8_t *msg_type, uint32_t *msg_size,
+                 char **msg)
 {
-  uint32_t read_bytes = 0;
-  const int32_t to_read = sizeof(dwm_ipc_header_t);
-  char header[to_read];
-  char *walk = header;
+  const uint32_t header_size = sizeof(dwm_ipc_header_t);
+  uint32_t size = 0;
 
-  // Try to read header
-  while (read_bytes < to_read) {
-    const ssize_t n = read(fd, header + read_bytes, to_read - read_bytes);
+  _Static_assert(sizeof(dwm_ipc_header_t) <= sizeof(c->header),
+                 "IPCClient.header is too small");
 
-    if (n == 0) {
-      if (read_bytes == 0) {
-        fprintf(stderr, "Unexpectedly reached EOF while reading header.");
-        fprintf(stderr,
-                "Read %" PRIu32 " bytes, expected %" PRIu32 " total bytes.\n",
-                read_bytes, to_read);
-        return -2;
-      } else {
-        fprintf(stderr, "Unexpectedly reached EOF while reading header.");
-        fprintf(stderr,
-                "Read %" PRIu32 " bytes, expected %" PRIu32 " total bytes.\n",
-                read_bytes, to_read);
-        return -3;
+  for (;;) {
+    char *dst;
+    uint32_t end = header_size;
+
+    if (c->read_bytes >= header_size) {
+      memcpy(&size, c->header + IPC_MAGIC_LEN, sizeof(uint32_t));
+      end += size;
+      if (c->read_bytes == end) break;
+      dst = c->payload + (c->read_bytes - header_size);
+    } else {
+      dst = c->header + c->read_bytes;
+    }
+
+    const ssize_t n = read(c->fd, dst, end - c->read_bytes);
+
+    if (n == 0) return -1;
+    if (n == -1) {
+      if (errno == EINTR) continue;
+      return errno == EAGAIN || errno == EWOULDBLOCK ? -2 : -1;
+    }
+    c->read_bytes += n;
+
+    // Header just completed: check it and make room for the payload
+    if (c->read_bytes == header_size) {
+      if (memcmp(c->header, IPC_MAGIC, IPC_MAGIC_LEN) != 0) {
+        fputs("Invalid magic string\n", stderr);
+        return -1;
       }
-    } else if (n == -1) {
-      // errno will still be set
-      return -1;
+      memcpy(&size, c->header + IPC_MAGIC_LEN, sizeof(uint32_t));
+      if (size > MAX_MESSAGE_SIZE) {
+        fprintf(stderr, "Message too long: %" PRIu32 " bytes\n", size);
+        return -1;
+      }
+      if (size > 0 && !(c->payload = malloc(size))) return -1;
     }
-
-    read_bytes += n;
   }
 
-  // Check if magic string in header matches
-  if (memcmp(walk, IPC_MAGIC, IPC_MAGIC_LEN) != 0) {
-    fprintf(stderr, "Invalid magic string. Got '%.*s', expected '%s'\n",
-            IPC_MAGIC_LEN, walk, IPC_MAGIC);
-    return -3;
-  }
-
-  walk += IPC_MAGIC_LEN;
-
-  // Extract reply size
-  memcpy(reply_size, walk, sizeof(uint32_t));
-  walk += sizeof(uint32_t);
-
-  if (*reply_size > MAX_MESSAGE_SIZE) {
-    fprintf(stderr, "Message too long: %" PRIu32 " bytes. ", *reply_size);
-    fprintf(stderr, "Maximum message size is: %d\n", MAX_MESSAGE_SIZE);
-    return -4;
-  }
-
-  // Extract message type
-  memcpy(msg_type, walk, sizeof(uint8_t));
-  walk += sizeof(uint8_t);
-
-  if (*reply_size > 0)
-    (*reply) = malloc(*reply_size);
-  else
-    return 0;
-
-  read_bytes = 0;
-  while (read_bytes < *reply_size) {
-    const ssize_t n = read(fd, *reply + read_bytes, *reply_size - read_bytes);
-
-    if (n == 0) {
-      fprintf(stderr, "Unexpectedly reached EOF while reading payload.");
-      fprintf(stderr, "Read %" PRIu32 " bytes, expected %" PRIu32 " bytes.\n",
-              read_bytes, *reply_size);
-      free(*reply);
-      return -2;
-    } else if (n == -1) {
-      // TODO: Should we return and wait for another epoll event?
-      // This would require saving the partial read in some way.
-      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-
-      free(*reply);
-      return -1;
-    }
-
-    read_bytes += n;
-  }
+  memcpy(msg_type, c->header + IPC_MAGIC_LEN + sizeof(uint32_t),
+         sizeof(uint8_t));
+  *msg_size = size;
+  *msg = c->payload;  // NULL for an empty message
+  c->payload = NULL;
+  c->read_bytes = 0;
 
   return 0;
 }
@@ -851,6 +818,12 @@ ipc_accept_client()
     fputs("Failed to set flags on new client fd", stderr);
   }
 
+  // A slow or stalled client must never block the window manager
+  if (fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) < 0) {
+    close(fd);
+    return -1;
+  }
+
   IPCClient *nc = ipc_client_new(fd);
   if (nc == NULL) return -1;
 
@@ -881,6 +854,7 @@ ipc_drop_client(IPCClient *c)
     ipc_list_remove_client(&ipc_clients, c);
 
     free(c->buffer);
+    free(c->payload);
     free(c);
 
     DEBUG("Successfully removed client on fd %d\n", fd);
@@ -896,18 +870,13 @@ ipc_read_client(IPCClient *c, IPCMessageType *msg_type, uint32_t *msg_size,
                 char **msg)
 {
   int fd = c->fd;
-  int ret =
-      ipc_recv_message(fd, (uint8_t *)msg_type, msg_size, (uint8_t **)msg);
+  int ret = ipc_recv_message(c, (uint8_t *)msg_type, msg_size, msg);
+
+  if (ret == -2) return -2;
 
   if (ret < 0) {
-    // This will happen if these errors occur while reading header
-    if (ret == -1 &&
-        (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
-      return -2;
-
-    fprintf(stderr, "Error reading message: dropping client at fd %d\n", fd);
+    fprintf(stderr, "Dropping client at fd %d\n", fd);
     ipc_drop_client(c);
-
     return -1;
   }
 
@@ -1160,7 +1129,16 @@ ipc_handle_client_epoll_event(struct epoll_event *ev, Monitor *mons,
     char *msg = NULL;
 
     DEBUG("Received message from fd %d\n", fd);
-    if (ipc_read_client(c, &msg_type, &msg_size, &msg) < 0) return -1;
+    int ret = ipc_read_client(c, &msg_type, &msg_size, &msg);
+    if (ret == -2) return 0;  // wait for the rest of the message
+    if (ret < 0) return -1;
+
+    if (!msg && (msg_type == IPC_TYPE_RUN_COMMAND ||
+                 msg_type == IPC_TYPE_GET_DWM_CLIENT ||
+                 msg_type == IPC_TYPE_SUBSCRIBE)) {
+      ipc_prepare_reply_failure(c, msg_type, "Empty message");
+      return 0;
+    }
 
     if (msg_type == IPC_TYPE_GET_MONITORS)
       ipc_get_monitors(c, mons, selmon);

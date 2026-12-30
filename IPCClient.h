@@ -17,6 +17,11 @@ struct IPCClient {
   char *buffer;
   uint32_t buffer_size;
 
+  // Incoming message, collected across reads until complete
+  char header[12];
+  char *payload;
+  uint32_t read_bytes;
+
   struct epoll_event event;
   IPCClient *next;
   IPCClient *prev;

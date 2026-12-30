@@ -17,6 +17,8 @@ ipc_client_new(int fd)
 
   c->buffer_size = 0;
   c->buffer = NULL;
+  c->payload = NULL;
+  c->read_bytes = 0;
   c->fd = fd;
   c->event.data.fd = fd;
   c->next = NULL;
